@@ -1,0 +1,108 @@
+const nodemailer = require('nodemailer');
+const Settings = require('../models/Settings');
+
+const getCredentials = () => {
+  const user =
+    process.env.GMAIL_USER ||
+    process.env.SMTP_USER ||
+    process.env.MAIL_USER ||
+    process.env.EMAIL_USER ||
+    '';
+  const pass =
+    process.env.GMAIL_APP_PASSWORD ||
+    process.env.SMTP_PASS ||
+    process.env.MAIL_PASS ||
+    process.env.EMAIL_PASS ||
+    '';
+  return { user: user.trim(), pass: pass.trim() };
+};
+
+const isMailerConfigured = () => {
+  const { user, pass } = getCredentials();
+  return Boolean(user && pass);
+};
+
+const createTransporter = () => {
+  const { user, pass } = getCredentials();
+  if (!user || !pass) return null;
+  if (process.env.SMTP_HOST) {
+    return nodemailer.createTransport({
+      host: process.env.SMTP_HOST,
+      port: Number(process.env.SMTP_PORT || 587),
+      secure: Number(process.env.SMTP_PORT) === 465,
+      auth: { user, pass },
+    });
+  }
+  return nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user, pass },
+  });
+};
+
+const wrapHtml = ({ schoolName = 'School ERP Institution', title, bodyHtml }) => `
+  <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;background:#ffffff;">
+    <div style="background:linear-gradient(135deg,#0B3B78,#1D63B8);padding:20px 24px;color:#ffffff;">
+      <div style="font-size:12px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:#FCD34D;">${schoolName}</div>
+      <h2 style="margin:6px 0 0;font-size:20px;font-weight:800;">${title}</h2>
+    </div>
+    <div style="padding:24px;color:#1e293b;font-size:14px;line-height:1.6;">
+      ${bodyHtml}
+    </div>
+    <div style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:14px 24px;font-size:11px;color:#64748b;text-align:center;">
+      Automated Notification • ${schoolName} ERP Portal
+    </div>
+  </div>
+`;
+
+/**
+ * Sends email synchronously when caller needs confirmation (e.g. OTP),
+ * returning { sent: true/false }.
+ */
+const sendMail = async ({ to, subject, title, bodyHtml }) => {
+  const recipients = Array.isArray(to) ? to.filter(Boolean) : [to].filter(Boolean);
+  const unique = [...new Set(recipients.map((e) => String(e).trim().toLowerCase()).filter((e) => e.includes('@')))];
+  if (unique.length === 0) return { sent: false, reason: 'No valid recipient email' };
+
+  const transporter = createTransporter();
+  if (!transporter) {
+    console.log(`[Mailer Preview - SMTP not set] To: ${unique.join(', ')} | Subject: ${subject}`);
+    return { sent: false, reason: 'Gmail SMTP credentials not set in .env' };
+  }
+
+  const settings = await Settings.findOne().select('schoolName').lean().catch(() => null);
+  const schoolName = settings?.schoolName || 'School ERP Institution';
+  const { user } = getCredentials();
+
+  await transporter.sendMail({
+    from: `"${schoolName}" <${user}>`,
+    to: unique.join(', '),
+    subject,
+    html: wrapHtml({ schoolName, title: title || subject, bodyHtml }),
+  });
+
+  return { sent: true };
+};
+
+/**
+ * Fire-and-forget notification helper so API responses remain instant and smooth.
+ */
+const notifyAsync = (payload) => {
+  setImmediate(() => {
+    sendMail(payload).catch((err) => {
+      console.error('[Mailer Error]', err.message);
+    });
+  });
+};
+
+const getAdminNotificationEmail = async () => {
+  const settings = await Settings.findOne().select('email').lean().catch(() => null);
+  const { user } = getCredentials();
+  return settings?.email || user || '';
+};
+
+module.exports = {
+  isMailerConfigured,
+  sendMail,
+  notifyAsync,
+  getAdminNotificationEmail,
+};

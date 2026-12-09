@@ -1,0 +1,169 @@
+const express = require('express');
+const Teacher = require('../models/Teacher');
+const { protect, authorizeModule } = require('../middleware/auth');
+const logAudit = require('../utils/auditLogger');
+const { notifyAsync } = require('../utils/mailer');
+
+const router = express.Router();
+router.use(protect);
+
+// Allow a logged-in teacher to view & update their own payment QR / UPI details
+router.get('/my-payment-qr', async (req, res) => {
+  try {
+    let teacher = null;
+    if (req.user.linkedModel === 'Teacher' && req.user.linkedProfileId) {
+      teacher = await Teacher.findById(req.user.linkedProfileId).lean();
+    }
+    if (!teacher) {
+      teacher = await Teacher.findOne({ email: req.user.email.toLowerCase() }).lean();
+    }
+    if (!teacher) {
+      return res.status(404).json({ message: 'No linked teacher profile found for this account' });
+    }
+    res.json({
+      _id: teacher._id,
+      name: teacher.name,
+      employeeId: teacher.employeeId,
+      email: teacher.email,
+      paymentDetails: teacher.paymentDetails || {},
+      salaryConfig: teacher.salaryConfig || {},
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.put('/my-payment-qr', async (req, res) => {
+  try {
+    let teacher = null;
+    if (req.user.linkedModel === 'Teacher' && req.user.linkedProfileId) {
+      teacher = await Teacher.findById(req.user.linkedProfileId);
+    }
+    if (!teacher) {
+      teacher = await Teacher.findOne({ email: req.user.email.toLowerCase() });
+    }
+    if (!teacher) {
+      return res.status(404).json({ message: 'No linked teacher profile found for this account' });
+    }
+    teacher.paymentDetails = {
+      ...(teacher.paymentDetails || {}),
+      upiId: req.body.upiId ?? teacher.paymentDetails?.upiId ?? '',
+      qrCodeUrl: req.body.qrCodeUrl ?? teacher.paymentDetails?.qrCodeUrl ?? '',
+      qrPayload: req.body.qrPayload ?? teacher.paymentDetails?.qrPayload ?? '',
+      accountHolderName: req.body.accountHolderName ?? teacher.paymentDetails?.accountHolderName ?? '',
+      bankName: req.body.bankName ?? teacher.paymentDetails?.bankName ?? '',
+      accountNumber: req.body.accountNumber ?? teacher.paymentDetails?.accountNumber ?? '',
+      ifsc: req.body.ifsc ?? teacher.paymentDetails?.ifsc ?? '',
+    };
+    await teacher.save();
+    await logAudit(req, {
+      action: 'UPDATE',
+      module: 'teachers',
+      targetId: teacher._id,
+      summary: `Teacher ${teacher.name} updated payment QR / UPI details`,
+    });
+    notifyAsync({
+      to: teacher.email,
+      subject: 'Payment QR / UPI Updated — School ERP',
+      title: 'Salary Payment QR Updated',
+      bodyHtml: `<p>Hello <strong>${teacher.name}</strong>,</p><p>Your salary payment UPI ID (<strong>${teacher.paymentDetails?.upiId || 'QR Image'}</strong>) was updated successfully.</p>`,
+    });
+    res.json(teacher);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+router.get('/', authorizeModule('teachers', 'view'), async (req, res) => {
+  try {
+    const { search, status } = req.query;
+    const filter = {};
+    if (status) filter.status = status;
+    if (search) {
+      filter.$or = [
+        { name: new RegExp(search, 'i') },
+        { employeeId: new RegExp(search, 'i') },
+        { specialization: new RegExp(search, 'i') },
+      ];
+    }
+    const teachers = await Teacher.find(filter)
+      .populate('assignedClasses.classId', 'name')
+      .populate('assignedSubjects', 'name code')
+      .populate('classTeacherOf.classId', 'name')
+      .sort({ createdAt: -1 });
+    res.json(teachers);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.post('/', authorizeModule('teachers', 'create'), async (req, res) => {
+  try {
+    const payload = { ...req.body };
+    if (!payload.employeeId) {
+      payload.employeeId = `TCH-${Date.now().toString().slice(-5)}`;
+    }
+    const teacher = await Teacher.create(payload);
+    await logAudit(req, {
+      action: 'CREATE',
+      module: 'teachers',
+      targetId: teacher._id,
+      summary: `Added teacher ${teacher.name} (${teacher.employeeId})`,
+    });
+    notifyAsync({
+      to: teacher.email,
+      subject: `Welcome to Faculty — ${teacher.name}`,
+      title: 'Teacher Profile Created',
+      bodyHtml: `<p>Hello <strong>${teacher.name}</strong>,</p><p>Your faculty profile (ID: <strong>${teacher.employeeId}</strong>) has been added to School ERP.</p>`,
+    });
+    res.status(201).json(teacher);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+router.put('/:id', authorizeModule('teachers', 'edit'), async (req, res) => {
+  try {
+    const teacher = await Teacher.findByIdAndUpdate(req.params.id, req.body, {
+      new: true,
+      runValidators: true,
+    })
+      .populate('assignedClasses.classId', 'name')
+      .populate('assignedSubjects', 'name code')
+      .populate('classTeacherOf.classId', 'name');
+    if (!teacher) return res.status(404).json({ message: 'Teacher not found' });
+    await logAudit(req, {
+      action: 'UPDATE',
+      module: 'teachers',
+      targetId: teacher._id,
+      summary: `Updated teacher ${teacher.name}`,
+    });
+    notifyAsync({
+      to: teacher.email,
+      subject: `Faculty Profile Updated — ${teacher.name}`,
+      title: 'Teacher Profile Updated',
+      bodyHtml: `<p>Hello <strong>${teacher.name}</strong>,</p><p>Your faculty profile was updated by ${req.user.name}.</p>`,
+    });
+    res.json(teacher);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+router.delete('/:id', authorizeModule('teachers', 'delete'), async (req, res) => {
+  try {
+    const teacher = await Teacher.findByIdAndDelete(req.params.id);
+    if (!teacher) return res.status(404).json({ message: 'Teacher not found' });
+    await logAudit(req, {
+      action: 'DELETE',
+      module: 'teachers',
+      targetId: req.params.id,
+      summary: `Deleted teacher ${teacher.name}`,
+    });
+    res.json({ message: 'Teacher deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+module.exports = router;
