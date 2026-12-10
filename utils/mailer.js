@@ -1,20 +1,23 @@
 const nodemailer = require('nodemailer');
+const mongoose = require('mongoose');
 const Settings = require('../models/Settings');
 
 const getCredentials = () => {
-  const user =
+  const user = (
     process.env.GMAIL_USER ||
     process.env.SMTP_USER ||
     process.env.MAIL_USER ||
     process.env.EMAIL_USER ||
-    '';
-  const pass =
+    ''
+  ).trim();
+  const rawPass =
     process.env.GMAIL_APP_PASSWORD ||
     process.env.SMTP_PASS ||
     process.env.MAIL_PASS ||
     process.env.EMAIL_PASS ||
     '';
-  return { user: user.trim(), pass: pass.trim() };
+  const pass = rawPass.replace(/\s+/g, '').trim();
+  return { user, pass };
 };
 
 const isMailerConfigured = () => {
@@ -31,11 +34,19 @@ const createTransporter = () => {
       port: Number(process.env.SMTP_PORT || 587),
       secure: Number(process.env.SMTP_PORT) === 465,
       auth: { user, pass },
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 20000,
     });
   }
   return nodemailer.createTransport({
-    service: 'gmail',
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
     auth: { user, pass },
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 20000,
   });
 };
 
@@ -58,7 +69,7 @@ const wrapHtml = ({ schoolName = 'School ERP Institution', title, bodyHtml }) =>
  * Sends email synchronously when caller needs confirmation (e.g. OTP),
  * returning { sent: true/false }.
  */
-const sendMail = async ({ to, subject, title, bodyHtml }) => {
+const sendMail = async ({ to, subject, title, bodyHtml, text }) => {
   const recipients = Array.isArray(to) ? to.filter(Boolean) : [to].filter(Boolean);
   const unique = [...new Set(recipients.map((e) => String(e).trim().toLowerCase()).filter((e) => e.includes('@')))];
   if (unique.length === 0) return { sent: false, reason: 'No valid recipient email' };
@@ -69,18 +80,26 @@ const sendMail = async ({ to, subject, title, bodyHtml }) => {
     return { sent: false, reason: 'Gmail SMTP credentials not set in .env' };
   }
 
-  const settings = await Settings.findOne().select('schoolName').lean().catch(() => null);
+  const settings =
+    mongoose.connection.readyState === 1
+      ? await Settings.findOne().select('schoolName').lean().catch(() => null)
+      : null;
   const schoolName = settings?.schoolName || 'School ERP Institution';
   const { user } = getCredentials();
 
-  await transporter.sendMail({
+  const html = wrapHtml({ schoolName, title: title || subject, bodyHtml });
+  const plainText = text || String(bodyHtml || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+  const info = await transporter.sendMail({
     from: `"${schoolName}" <${user}>`,
+    replyTo: user,
     to: unique.join(', '),
     subject,
-    html: wrapHtml({ schoolName, title: title || subject, bodyHtml }),
+    text: plainText,
+    html,
   });
 
-  return { sent: true };
+  return { sent: true, messageId: info.messageId };
 };
 
 /**
@@ -95,7 +114,10 @@ const notifyAsync = (payload) => {
 };
 
 const getAdminNotificationEmail = async () => {
-  const settings = await Settings.findOne().select('email').lean().catch(() => null);
+  const settings =
+    mongoose.connection.readyState === 1
+      ? await Settings.findOne().select('email').lean().catch(() => null)
+      : null;
   const { user } = getCredentials();
   return settings?.email || user || '';
 };

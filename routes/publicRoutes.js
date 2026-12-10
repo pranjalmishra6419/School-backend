@@ -97,7 +97,7 @@ router.post('/send-otp', async (req, res) => {
         verified: false,
         expiresAt: new Date(Date.now() + 10 * 60 * 1000),
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
 
     let mailResult = { sent: false };
@@ -115,13 +115,19 @@ router.post('/send-otp', async (req, res) => {
       });
     } catch (err) {
       console.error('Public OTP send error:', err.message);
+      mailResult = { sent: false, reason: err.message };
+    }
+
+    if (!mailResult.sent) {
+      console.log(`[Public OTP Fallback] ${email} (${purpose}) -> OTP: ${otp} | Reason: ${mailResult.reason || 'Unknown'}`);
     }
 
     res.json({
       message: mailResult.sent
-        ? `6-digit verification OTP sent to ${email}`
-        : `OTP generated for ${email} (Gmail SMTP not set in .env — preview OTP shown below)`,
+        ? `6-digit verification OTP sent to ${email}. Please check your inbox (and spam folder).`
+        : `OTP generated for ${email} (${mailResult.reason || 'Email delivery unavailable'} — preview OTP shown below).`,
       emailSent: mailResult.sent,
+      mailError: mailResult.sent ? undefined : mailResult.reason,
       previewOtp: mailResult.sent ? undefined : otp,
     });
   } catch (err) {
@@ -135,6 +141,10 @@ router.post('/verify-otp', async (req, res) => {
     const email = (req.body.email || '').toLowerCase().trim();
     const otp = String(req.body.otp || '').trim();
     const purpose = req.body.purpose === 'contact' ? 'contact' : 'registration';
+
+    if (!email || !otp) {
+      return res.status(400).json({ message: 'Email and 6-digit OTP are required' });
+    }
 
     const doc = await EmailOtp.findOne({ email, purpose });
     if (!doc || doc.otp !== otp) {
@@ -220,23 +230,33 @@ router.post('/admission-enquiry', async (req, res) => {
     await EmailOtp.deleteMany({ email: cleanEmail, purpose: 'registration' });
 
     const adminEmail = await getAdminNotificationEmail();
-    notifyAsync({
-      to: cleanEmail,
-      subject: `Student Registration Received (${upcomingSession})`,
-      title: 'Registration Application Submitted',
-      bodyHtml: `<p>Dear <strong>${parentName}</strong>,</p><p>Your student registration request for <strong>${studentName}</strong> (Class: <strong>${applyingClass}</strong>, Session: <strong>${upcomingSession}</strong>) has been received.</p><p>You will receive an email update once our admission desk reviews your application.</p>`,
-    });
+    let applicantMailResult = { sent: false };
+    try {
+      applicantMailResult = await sendMail({
+        to: cleanEmail,
+        subject: `Registration Request Successfully Submitted — ${studentName} (${upcomingSession})`,
+        title: 'Registration Request Successfully Submitted',
+        bodyHtml: `<p>Dear <strong>${parentName}</strong>,</p><p>Your registration request for <strong>${studentName}</strong> (Class: <strong>${applyingClass}</strong>, Session: <strong>${upcomingSession}</strong>) has been <strong>successfully submitted</strong>.</p><p>Your application is now pending review and approval by the <strong>Super Admin</strong>. Once accepted, you will receive another email containing your ERP Portal <strong>login email and auto-generated password</strong> so you can sign in.</p>`,
+      });
+    } catch (mailErr) {
+      console.error('Registration confirmation email error:', mailErr.message);
+      applicantMailResult = { sent: false, reason: mailErr.message };
+    }
+
     if (adminEmail) {
       notifyAsync({
         to: adminEmail,
         subject: `New Student Registration: ${studentName} (${applyingClass})`,
         title: 'New Upcoming Session Registration',
-        bodyHtml: `<p><strong>Student:</strong> ${studentName}<br/><strong>Parent:</strong> ${parentName}<br/><strong>Class:</strong> ${applyingClass}<br/><strong>Session:</strong> ${upcomingSession}<br/><strong>Phone:</strong> ${phone}<br/><strong>Email:</strong> ${cleanEmail} (Verified)</p>`,
+        bodyHtml: `<p><strong>Student:</strong> ${studentName}<br/><strong>Parent:</strong> ${parentName}<br/><strong>Class:</strong> ${applyingClass}<br/><strong>Session:</strong> ${upcomingSession}<br/><strong>Phone:</strong> ${phone}<br/><strong>Email:</strong> ${cleanEmail} (Verified)</p><p><em>Awaiting Super Admin approval in Admissions module.</em></p>`,
       });
     }
 
     res.status(201).json({
-      message: `Student registration submitted for Session ${upcomingSession}! Confirmation sent to ${cleanEmail}.`,
+      message: applicantMailResult.sent
+        ? `Registration request successfully submitted for Session ${upcomingSession}! Confirmation email sent to ${cleanEmail}.`
+        : `Registration request successfully submitted for Session ${upcomingSession}! (Note: Email server not configured — Super Admin can review & approve in Admissions.)`,
+      emailSent: applicantMailResult.sent,
       enquiry: created,
     });
   } catch (err) {

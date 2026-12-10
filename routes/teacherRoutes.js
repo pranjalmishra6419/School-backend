@@ -1,6 +1,13 @@
 const express = require('express');
+const crypto = require('crypto');
 const Teacher = require('../models/Teacher');
+const User = require('../models/User');
+const Attendance = require('../models/Attendance');
+const SalaryRecord = require('../models/SalaryRecord');
+const ClassRoom = require('../models/ClassRoom');
+const Subject = require('../models/Subject');
 const { protect, authorizeModule } = require('../middleware/auth');
+const { canManageRole } = require('../config/permissions');
 const logAudit = require('../utils/auditLogger');
 const { notifyAsync } = require('../utils/mailer');
 
@@ -99,22 +106,50 @@ router.get('/', authorizeModule('teachers', 'view'), async (req, res) => {
 
 router.post('/', authorizeModule('teachers', 'create'), async (req, res) => {
   try {
+    if (!canManageRole(req.user.role, 'Teacher')) {
+      return res.status(403).json({
+        message: `Access denied: ${req.user.role} cannot create Teacher accounts.`,
+      });
+    }
     const payload = { ...req.body };
     if (!payload.employeeId) {
       payload.employeeId = `TCH-${Date.now().toString().slice(-5)}`;
     }
     const teacher = await Teacher.create(payload);
+
+    const cleanEmail = (teacher.email || '').toLowerCase().trim();
+    let generatedPassword = '';
+    if (cleanEmail) {
+      const existingUser = await User.findOne({ email: cleanEmail });
+      if (!existingUser) {
+        generatedPassword = `Tch@${crypto.randomInt(100000, 999999)}`;
+        await User.create({
+          name: teacher.name,
+          email: cleanEmail,
+          phone: teacher.phone || '',
+          password: generatedPassword,
+          role: 'Teacher',
+          status: teacher.status === 'Active' ? 'Active' : 'Blocked',
+          linkedProfileId: teacher._id,
+          linkedModel: 'Teacher',
+        });
+      }
+    }
+
     await logAudit(req, {
       action: 'CREATE',
       module: 'teachers',
       targetId: teacher._id,
       summary: `Added teacher ${teacher.name} (${teacher.employeeId})`,
     });
+    const credHtml = generatedPassword
+      ? `<p><strong>Portal Login Email:</strong> ${cleanEmail}<br/><strong>Auto-Generated Password:</strong> <code>${generatedPassword}</code></p>`
+      : '';
     notifyAsync({
       to: teacher.email,
       subject: `Welcome to Faculty — ${teacher.name}`,
       title: 'Teacher Profile Created',
-      bodyHtml: `<p>Hello <strong>${teacher.name}</strong>,</p><p>Your faculty profile (ID: <strong>${teacher.employeeId}</strong>) has been added to School ERP.</p>`,
+      bodyHtml: `<p>Hello <strong>${teacher.name}</strong>,</p><p>Your faculty profile (ID: <strong>${teacher.employeeId}</strong>) has been added to School ERP.</p>${credHtml}`,
     });
     res.status(201).json(teacher);
   } catch (err) {
@@ -125,13 +160,31 @@ router.post('/', authorizeModule('teachers', 'create'), async (req, res) => {
 router.put('/:id', authorizeModule('teachers', 'edit'), async (req, res) => {
   try {
     const teacher = await Teacher.findByIdAndUpdate(req.params.id, req.body, {
-      new: true,
+      returnDocument: 'after',
       runValidators: true,
     })
       .populate('assignedClasses.classId', 'name')
       .populate('assignedSubjects', 'name code')
       .populate('classTeacherOf.classId', 'name');
     if (!teacher) return res.status(404).json({ message: 'Teacher not found' });
+
+    const cleanEmail = (teacher.email || '').toLowerCase().trim();
+    const linkedUser = await User.findOne({ linkedProfileId: teacher._id, linkedModel: 'Teacher' });
+    if (linkedUser) {
+      linkedUser.name = teacher.name;
+      if (cleanEmail) linkedUser.email = cleanEmail;
+      linkedUser.phone = teacher.phone || '';
+      linkedUser.status = teacher.status === 'Active' ? 'Active' : 'Blocked';
+      await linkedUser.save();
+    }
+    await Promise.all([
+      Attendance.updateMany({ targetType: 'Teacher', targetId: teacher._id }, { $set: { targetName: teacher.name } }),
+      SalaryRecord.updateMany(
+        { employeeType: 'Teacher', employeeId: teacher._id },
+        { $set: { employeeName: teacher.name } }
+      ),
+    ]);
+
     await logAudit(req, {
       action: 'UPDATE',
       module: 'teachers',
@@ -154,11 +207,29 @@ router.delete('/:id', authorizeModule('teachers', 'delete'), async (req, res) =>
   try {
     const teacher = await Teacher.findByIdAndDelete(req.params.id);
     if (!teacher) return res.status(404).json({ message: 'Teacher not found' });
+
+    const cleanEmail = (teacher.email || '').toLowerCase().trim();
+    await Promise.all([
+      User.deleteMany({
+        $or: [
+          { linkedProfileId: teacher._id, linkedModel: 'Teacher' },
+          ...(cleanEmail ? [{ email: cleanEmail, role: 'Teacher' }] : []),
+        ],
+      }),
+      Attendance.deleteMany({ targetType: 'Teacher', targetId: teacher._id }),
+      Subject.updateMany({}, { $pull: { teacherIds: teacher._id } }),
+      ClassRoom.updateMany(
+        { 'sections.classTeacherId': teacher._id },
+        { $set: { 'sections.$[elem].classTeacherId': null } },
+        { arrayFilters: [{ 'elem.classTeacherId': teacher._id }] }
+      ),
+    ]);
+
     await logAudit(req, {
       action: 'DELETE',
       module: 'teachers',
       targetId: req.params.id,
-      summary: `Deleted teacher ${teacher.name}`,
+      summary: `Deleted teacher ${teacher.name} & cleaned linked records`,
     });
     res.json({ message: 'Teacher deleted' });
   } catch (err) {

@@ -1,7 +1,9 @@
 const express = require('express');
 const Timetable = require('../models/Timetable');
+const Student = require('../models/Student');
 const { protect, authorizeModule } = require('../middleware/auth');
 const logAudit = require('../utils/auditLogger');
+const { getStudentForUser, getParentForUser } = require('../utils/roleScope');
 
 const router = express.Router();
 router.use(protect);
@@ -12,6 +14,19 @@ router.get('/', authorizeModule('timetable', 'view'), async (req, res) => {
     const filter = {};
     if (classId) filter.classId = classId;
     if (sectionName) filter.sectionName = sectionName;
+
+    if (req.user.role === 'Student') {
+      const st = await getStudentForUser(req.user);
+      if (!st?.classId) return res.json([]);
+      filter.classId = st.classId;
+      if (st.sectionName) filter.sectionName = st.sectionName;
+    } else if (req.user.role === 'Parent') {
+      const p = await getParentForUser(req.user);
+      const children = await Student.find({ _id: { $in: p?.childrenIds || [] } }).select('classId').lean();
+      const classIds = children.map((c) => c.classId).filter(Boolean);
+      if (classIds.length === 0) return res.json([]);
+      filter.classId = { $in: classIds };
+    }
 
     let rows = await Timetable.find(filter)
       .populate('classId', 'name')
@@ -43,7 +58,7 @@ router.post('/', authorizeModule('timetable', 'create'), async (req, res) => {
     const doc = await Timetable.findOneAndUpdate(
       { classId, sectionName: sectionName || 'A', day },
       { classId, sectionName: sectionName || 'A', day, periods, sessionId },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     )
       .populate('classId', 'name')
       .populate('periods.subjectId', 'name code')

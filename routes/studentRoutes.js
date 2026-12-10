@@ -1,12 +1,71 @@
 const express = require('express');
+const crypto = require('crypto');
 const Student = require('../models/Student');
 const ClassRoom = require('../models/ClassRoom');
+const User = require('../models/User');
+const Parent = require('../models/Parent');
+const Attendance = require('../models/Attendance');
+const FeeRecord = require('../models/FeeRecord');
+const ExamMark = require('../models/ExamMark');
+const BookIssue = require('../models/BookIssue');
+const LeaveRequest = require('../models/LeaveRequest');
+const TransportRoute = require('../models/TransportRoute');
+const Homework = require('../models/Homework');
+const AdmissionEnquiry = require('../models/AdmissionEnquiry');
 const { protect, authorizeModule } = require('../middleware/auth');
 const logAudit = require('../utils/auditLogger');
 const { notifyAsync } = require('../utils/mailer');
+const { isManagementRole, getStudentForUser, getParentForUser } = require('../utils/roleScope');
 
 const router = express.Router();
 router.use(protect);
+
+const syncParentLink = async (student) => {
+  const parentEmail = (student.parentDetails?.email || '').toLowerCase().trim();
+  if (!parentEmail) return;
+  const parentDoc = await Parent.findOne({ email: parentEmail });
+  if (parentDoc) {
+    const exists = (parentDoc.childrenIds || []).some((id) => String(id) === String(student._id));
+    if (!exists) {
+      parentDoc.childrenIds.push(student._id);
+      await parentDoc.save();
+    }
+  }
+};
+
+const syncStudentChanges = async (student) => {
+  const fullName = `${student.firstName} ${student.lastName}`.trim();
+  const cleanEmail = (student.email || '').toLowerCase().trim();
+
+  // Sync linked User account (name, email, phone, Active/Blocked status)
+  const linkedUser = await User.findOne({ linkedProfileId: student._id, linkedModel: 'Student' });
+  if (linkedUser) {
+    linkedUser.name = fullName;
+    if (cleanEmail) linkedUser.email = cleanEmail;
+    linkedUser.phone = student.phone || '';
+    linkedUser.status = student.status === 'Active' ? 'Active' : 'Blocked';
+    await linkedUser.save();
+  }
+
+  // Sync denormalized names/classes across Attendance & BookIssue
+  await Promise.all([
+    Attendance.updateMany(
+      { targetType: 'Student', targetId: student._id },
+      {
+        $set: {
+          targetName: fullName,
+          ...(student.classId ? { classId: student.classId?._id || student.classId } : {}),
+          ...(student.sectionName ? { sectionName: student.sectionName } : {}),
+        },
+      }
+    ),
+    BookIssue.updateMany(
+      { borrowerType: 'Student', borrowerId: student._id },
+      { $set: { borrowerName: fullName } }
+    ),
+    syncParentLink(student),
+  ]);
+};
 
 router.get('/', authorizeModule('students', 'view'), async (req, res) => {
   try {
@@ -25,6 +84,18 @@ router.get('/', authorizeModule('students', 'view'), async (req, res) => {
         { 'parentDetails.phone': new RegExp(search, 'i') },
       ];
     }
+
+    if (req.user.role === 'Student') {
+      const st = await getStudentForUser(req.user);
+      if (!st) return res.json([]);
+      filter._id = st._id;
+    } else if (req.user.role === 'Parent') {
+      const parent = await getParentForUser(req.user);
+      const childIds = parent?.childrenIds || [];
+      if (childIds.length === 0) return res.json([]);
+      filter._id = { $in: childIds };
+    }
+
     const students = await Student.find(filter)
       .populate('classId', 'name')
       .populate('sessionId', 'name')
@@ -37,6 +108,9 @@ router.get('/', authorizeModule('students', 'view'), async (req, res) => {
 
 router.get('/leaving-records', authorizeModule('students', 'view'), async (req, res) => {
   try {
+    if (!isManagementRole(req.user.role) && req.user.role !== 'Receptionist') {
+      return res.json([]);
+    }
     const records = await Student.find({
       $or: [{ status: 'Transferred' }, { status: 'Inactive' }, { 'tcDetails.issued': true }],
     })
@@ -50,6 +124,19 @@ router.get('/leaving-records', authorizeModule('students', 'view'), async (req, 
 
 router.get('/:id', authorizeModule('students', 'view'), async (req, res) => {
   try {
+    if (req.user.role === 'Student') {
+      const st = await getStudentForUser(req.user);
+      if (!st || String(st._id) !== String(req.params.id)) {
+        return res.status(403).json({ message: 'You can only view your own student profile' });
+      }
+    } else if (req.user.role === 'Parent') {
+      const parent = await getParentForUser(req.user);
+      const isChild = (parent?.childrenIds || []).some((id) => String(id) === String(req.params.id));
+      if (!isChild) {
+        return res.status(403).json({ message: 'You can only view your own children' });
+      }
+    }
+
     const student = await Student.findById(req.params.id)
       .populate('classId', 'name sections')
       .populate('sessionId', 'name');
@@ -67,17 +154,42 @@ router.post('/', authorizeModule('students', 'create'), async (req, res) => {
       payload.admissionNo = `ADM-${Date.now().toString().slice(-6)}`;
     }
     const student = await Student.create(payload);
+
+    // Automatically create Student portal User login if email provided & doesn't exist
+    const cleanEmail = (student.email || '').toLowerCase().trim();
+    let generatedPassword = '';
+    if (cleanEmail) {
+      const existingUser = await User.findOne({ email: cleanEmail });
+      if (!existingUser) {
+        generatedPassword = `Stu@${crypto.randomInt(100000, 999999)}`;
+        await User.create({
+          name: `${student.firstName} ${student.lastName}`.trim(),
+          email: cleanEmail,
+          phone: student.phone || '',
+          password: generatedPassword,
+          role: 'Student',
+          status: student.status === 'Active' ? 'Active' : 'Blocked',
+          linkedProfileId: student._id,
+          linkedModel: 'Student',
+        });
+      }
+    }
+    await syncParentLink(student);
+
     await logAudit(req, {
       action: 'CREATE',
       module: 'students',
       targetId: student._id,
       summary: `Admitted student ${student.firstName} ${student.lastName} (${student.admissionNo})`,
     });
+    const loginHtml = generatedPassword
+      ? `<p><strong>Portal Login Email:</strong> ${cleanEmail}<br/><strong>Auto-Generated Password:</strong> <code>${generatedPassword}</code></p>`
+      : '';
     notifyAsync({
       to: [student.email, student.parentDetails?.email],
       subject: `Admission Confirmed — ${student.firstName} ${student.lastName}`,
       title: 'Student Admission Registered',
-      bodyHtml: `<p>Dear Parent / Student,</p><p><strong>${student.firstName} ${student.lastName}</strong> has been enrolled with Admission No. <strong>${student.admissionNo}</strong>.</p>`,
+      bodyHtml: `<p>Dear Parent / Student,</p><p><strong>${student.firstName} ${student.lastName}</strong> has been enrolled with Admission No. <strong>${student.admissionNo}</strong>.</p>${loginHtml}`,
     });
     res.status(201).json(student);
   } catch (err) {
@@ -88,10 +200,13 @@ router.post('/', authorizeModule('students', 'create'), async (req, res) => {
 router.put('/:id', authorizeModule('students', 'edit'), async (req, res) => {
   try {
     const student = await Student.findByIdAndUpdate(req.params.id, req.body, {
-      new: true,
+      returnDocument: 'after',
       runValidators: true,
     }).populate('classId', 'name');
     if (!student) return res.status(404).json({ message: 'Student not found' });
+
+    await syncStudentChanges(student);
+
     await logAudit(req, {
       action: 'UPDATE',
       module: 'students',
@@ -138,6 +253,10 @@ router.post('/promote', authorizeModule('students', 'edit'), async (req, res) =>
       s.classId = toClassId;
       if (toSectionName) s.sectionName = toSectionName;
       await s.save();
+      await Attendance.updateMany(
+        { targetType: 'Student', targetId: s._id },
+        { $set: { classId: toClassId, ...(toSectionName ? { sectionName: toSectionName } : {}) } }
+      );
     }
     await logAudit(req, {
       action: 'UPDATE',
@@ -166,6 +285,13 @@ router.post('/:id/issue-tc', authorizeModule('students', 'edit'), async (req, re
     };
     student.status = 'Transferred';
     await student.save();
+
+    // Immediately deactivate linked Student login account
+    await User.updateMany(
+      { linkedProfileId: student._id, linkedModel: 'Student' },
+      { $set: { status: 'Blocked' } }
+    );
+
     await logAudit(req, {
       action: 'UPDATE',
       module: 'students',
@@ -188,13 +314,34 @@ router.delete('/:id', authorizeModule('students', 'delete'), async (req, res) =>
   try {
     const student = await Student.findByIdAndDelete(req.params.id);
     if (!student) return res.status(404).json({ message: 'Student not found' });
+
+    const cleanEmail = (student.email || '').toLowerCase().trim();
+    await Promise.all([
+      // Remove Student login account so nothing works for that student anymore
+      User.deleteMany({
+        $or: [
+          { linkedProfileId: student._id, linkedModel: 'Student' },
+          ...(cleanEmail ? [{ email: cleanEmail, role: 'Student' }] : []),
+        ],
+      }),
+      Attendance.deleteMany({ targetType: 'Student', targetId: student._id }),
+      FeeRecord.deleteMany({ studentId: student._id }),
+      ExamMark.deleteMany({ studentId: student._id }),
+      BookIssue.deleteMany({ borrowerType: 'Student', borrowerId: student._id }),
+      LeaveRequest.deleteMany({ applicantId: student._id }),
+      TransportRoute.updateMany({}, { $pull: { assignedStudents: { studentId: student._id } } }),
+      Parent.updateMany({}, { $pull: { childrenIds: student._id } }),
+      Homework.updateMany({}, { $pull: { submissions: { studentId: student._id } } }),
+      AdmissionEnquiry.updateMany({ convertedStudentId: student._id }, { $set: { convertedStudentId: null } }),
+    ]);
+
     await logAudit(req, {
       action: 'DELETE',
       module: 'students',
       targetId: req.params.id,
-      summary: `Deleted student ${student.firstName} ${student.lastName}`,
+      summary: `Deleted student ${student.firstName} ${student.lastName} (${student.admissionNo}) & cascaded cleanup`,
     });
-    res.json({ message: 'Student deleted' });
+    res.json({ message: 'Student and all linked portal access/records deleted' });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

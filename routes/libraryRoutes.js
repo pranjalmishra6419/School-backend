@@ -3,6 +3,7 @@ const Book = require('../models/Book');
 const BookIssue = require('../models/BookIssue');
 const { protect, authorizeModule } = require('../middleware/auth');
 const logAudit = require('../utils/auditLogger');
+const { isManagementRole, getStudentForUser, getParentForUser, getTeacherForUser } = require('../utils/roleScope');
 
 const router = express.Router();
 router.use(protect);
@@ -46,7 +47,7 @@ router.post('/books', authorizeModule('library', 'create'), async (req, res) => 
 
 router.put('/books/:id', authorizeModule('library', 'edit'), async (req, res) => {
   try {
-    const book = await Book.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    const book = await Book.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' });
     res.json(book);
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -65,7 +66,24 @@ router.delete('/books/:id', authorizeModule('library', 'delete'), async (req, re
 // --- Book Issues ---
 router.get('/issues', authorizeModule('library', 'view'), async (req, res) => {
   try {
-    const issues = await BookIssue.find()
+    const filter = {};
+    if (!isManagementRole(req.user.role) && req.user.role !== 'Librarian') {
+      if (req.user.role === 'Student') {
+        const st = await getStudentForUser(req.user);
+        if (!st) return res.json([]);
+        filter.borrowerId = st._id;
+      } else if (req.user.role === 'Parent') {
+        const p = await getParentForUser(req.user);
+        const childIds = p?.childrenIds || [];
+        if (childIds.length === 0) return res.json([]);
+        filter.borrowerId = { $in: childIds };
+      } else if (req.user.role === 'Teacher') {
+        const t = await getTeacherForUser(req.user);
+        if (!t) return res.json([]);
+        filter.borrowerId = t._id;
+      }
+    }
+    const issues = await BookIssue.find(filter)
       .populate('bookId', 'title bookCode isbn author')
       .sort({ createdAt: -1 });
     res.json(issues);

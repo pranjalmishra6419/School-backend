@@ -23,6 +23,7 @@ const admissionEnquirySchema = new mongoose.Schema(
     },
     notes: { type: String, default: '' },
     followUpDate: { type: Date },
+    convertedStudentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Student', default: null },
   },
   { timestamps: true }
 );

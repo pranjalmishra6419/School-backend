@@ -1,6 +1,9 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const Student = require('../models/Student');
+const Teacher = require('../models/Teacher');
+const Staff = require('../models/Staff');
 const { protect, getEffectivePermissions } = require('../middleware/auth');
 const logAudit = require('../utils/auditLogger');
 const { sendMail, notifyAsync } = require('../utils/mailer');
@@ -24,6 +27,25 @@ router.post('/login', async (req, res) => {
     }
     if (user.status === 'Blocked') {
       return res.status(403).json({ message: 'Account is blocked by administrator' });
+    }
+
+    if (user.role === 'Student') {
+      const student = user.linkedProfileId
+        ? await Student.findById(user.linkedProfileId).select('status').lean()
+        : await Student.findOne({ email: user.email.toLowerCase() }).select('status').lean();
+      if (!student || student.status !== 'Active') {
+        return res.status(403).json({ message: 'Student account is inactive or removed by administration' });
+      }
+    } else if (user.role === 'Teacher' && user.linkedProfileId) {
+      const teacher = await Teacher.findById(user.linkedProfileId).select('status').lean();
+      if (!teacher || teacher.status !== 'Active') {
+        return res.status(403).json({ message: 'Teacher account is inactive or removed by administration' });
+      }
+    } else if ((user.role === 'Peon' || user.role === 'Chowkidar') && user.linkedProfileId) {
+      const staff = await Staff.findById(user.linkedProfileId).select('status').lean();
+      if (!staff || staff.status !== 'Active') {
+        return res.status(403).json({ message: 'Staff account is inactive or removed by administration' });
+      }
     }
 
     user.lastLogin = new Date();
@@ -126,6 +148,25 @@ router.post('/forgot-password', async (req, res) => {
       return res.status(403).json({ message: 'Account is blocked by administrator' });
     }
 
+    if (user.role === 'Student') {
+      const student = user.linkedProfileId
+        ? await Student.findById(user.linkedProfileId).select('status').lean()
+        : await Student.findOne({ email: user.email.toLowerCase() }).select('status').lean();
+      if (!student || student.status !== 'Active') {
+        return res.status(403).json({ message: 'Student account is inactive or removed by administration' });
+      }
+    } else if (user.role === 'Teacher' && user.linkedProfileId) {
+      const teacher = await Teacher.findById(user.linkedProfileId).select('status').lean();
+      if (!teacher || teacher.status !== 'Active') {
+        return res.status(403).json({ message: 'Teacher account is inactive or removed by administration' });
+      }
+    } else if ((user.role === 'Peon' || user.role === 'Chowkidar') && user.linkedProfileId) {
+      const staff = await Staff.findById(user.linkedProfileId).select('status').lean();
+      if (!staff || staff.status !== 'Active') {
+        return res.status(403).json({ message: 'Staff account is inactive or removed by administration' });
+      }
+    }
+
     const otp = String(Math.floor(100000 + Math.random() * 900000));
     user.resetOtp = otp;
     user.resetOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
@@ -152,8 +193,9 @@ router.post('/forgot-password', async (req, res) => {
     res.json({
       message: mailResult.sent
         ? `6-digit OTP sent to ${user.email}. Please check your Gmail inbox.`
-        : `OTP generated for ${user.email} (Gmail SMTP not configured in .env — preview OTP provided below).`,
+        : `OTP generated for ${user.email} (${mailResult.reason || 'Gmail SMTP unavailable'} — preview OTP provided below).`,
       emailSent: mailResult.sent,
+      mailError: mailResult.sent ? undefined : mailResult.reason,
       previewOtp: mailResult.sent ? undefined : otp,
     });
   } catch (err) {

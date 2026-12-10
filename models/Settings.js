@@ -166,6 +166,12 @@ const settingsSchema = new mongoose.Schema(
         type: Boolean,
         default: true
       }
+    },
+
+    // Optional removable Super Admin Credentials Directory visibility
+    showCredentialsDirectory: {
+      type: Boolean,
+      default: true
     }
   },
 

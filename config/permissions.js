@@ -12,6 +12,33 @@ const ROLES = [
   'Parent',
 ];
 
+const ROLE_RANK = {
+  'Super Admin': 100,
+  Admin: 80,
+  Manager: 60,
+  Teacher: 40,
+  Accountant: 40,
+  Librarian: 40,
+  Receptionist: 40,
+  Peon: 20,
+  Chowkidar: 20,
+  Parent: 10,
+  Student: 10,
+};
+
+const FEE_COLLECTOR_ROLES = ['Super Admin', 'Admin', 'Teacher', 'Manager'];
+
+const getRoleRank = (role) => ROLE_RANK[role] || 0;
+
+/**
+ * Strict downward hierarchy check:
+ * An actor can only create/manage users or role permissions strictly below their own role rank.
+ */
+const canManageRole = (actorRole, targetRole) => {
+  if (!ROLES.includes(actorRole) || !ROLES.includes(targetRole)) return false;
+  return getRoleRank(actorRole) > getRoleRank(targetRole);
+};
+
 const MODULES = [
   'dashboard',
   'users',
@@ -67,6 +94,8 @@ const DEFAULT_ROLE_PERMISSIONS = {
   'Super Admin': fullAccess(),
   Admin: (() => {
     const p = fullAccess();
+    // Settings is strictly Super Admin only
+    p.settings = { view: false, create: false, edit: false, delete: false };
     return p;
   })(),
   Manager: makePerms({
@@ -95,6 +124,7 @@ const DEFAULT_ROLE_PERMISSIONS = {
     timetable: { view: true },
     exams: { view: true, create: true, edit: true },
     homework: { view: true, create: true, edit: true, delete: true },
+    fees: { view: true, create: true },
     library: { view: true },
     complaints: { view: true, create: true },
     notices: { view: true },
@@ -117,7 +147,7 @@ const DEFAULT_ROLE_PERMISSIONS = {
   Accountant: makePerms({
     dashboard: { view: true },
     students: { view: true },
-    fees: { view: true, create: true, edit: true, delete: true },
+    fees: { view: true },
     payroll: { view: true, create: true, edit: true },
     accounts: { view: true, create: true, edit: true, delete: true },
     reports: { view: true },
@@ -161,7 +191,7 @@ const DEFAULT_ROLE_PERMISSIONS = {
     students: { view: true },
     attendance: { view: true },
     timetable: { view: true },
-    fees: { view: true, create: true },
+    fees: { view: true },
     exams: { view: true },
     homework: { view: true },
     notices: { view: true },
@@ -171,4 +201,12 @@ const DEFAULT_ROLE_PERMISSIONS = {
   }),
 };
 
-module.exports = { ROLES, MODULES, DEFAULT_ROLE_PERMISSIONS };
+module.exports = {
+  ROLES,
+  MODULES,
+  ROLE_RANK,
+  FEE_COLLECTOR_ROLES,
+  getRoleRank,
+  canManageRole,
+  DEFAULT_ROLE_PERMISSIONS,
+};

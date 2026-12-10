@@ -1,9 +1,11 @@
 const express = require('express');
 const Exam = require('../models/Exam');
 const ExamMark = require('../models/ExamMark');
+const Student = require('../models/Student');
 const Settings = require('../models/Settings');
 const { protect, authorizeModule } = require('../middleware/auth');
 const logAudit = require('../utils/auditLogger');
+const { getStudentForUser, getParentForUser } = require('../utils/roleScope');
 
 const router = express.Router();
 router.use(protect);
@@ -19,7 +21,21 @@ const computeGrade = (percent, scale) => {
 
 router.get('/', authorizeModule('exams', 'view'), async (req, res) => {
   try {
-    const exams = await Exam.find()
+    const filter = {};
+    if (req.user.role === 'Student') {
+      const st = await getStudentForUser(req.user);
+      if (!st) return res.json([]);
+      filter.$or = [{ classIds: { $size: 0 } }, ...(st.classId ? [{ classIds: st.classId }] : [])];
+      filter.published = true;
+    } else if (req.user.role === 'Parent') {
+      const p = await getParentForUser(req.user);
+      const children = await Student.find({ _id: { $in: p?.childrenIds || [] } }).select('classId').lean();
+      const classIds = children.map((c) => c.classId).filter(Boolean);
+      filter.$or = [{ classIds: { $size: 0 } }, ...(classIds.length ? [{ classIds: { $in: classIds } }] : [])];
+      filter.published = true;
+    }
+
+    const exams = await Exam.find(filter)
       .populate('classIds', 'name')
       .populate('schedule.classId', 'name')
       .populate('schedule.subjectId', 'name code')
@@ -47,7 +63,7 @@ router.post('/', authorizeModule('exams', 'create'), async (req, res) => {
 
 router.put('/:id', authorizeModule('exams', 'edit'), async (req, res) => {
   try {
-    const exam = await Exam.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    const exam = await Exam.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' });
     res.json(exam);
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -73,6 +89,22 @@ router.get('/marks', authorizeModule('exams', 'view'), async (req, res) => {
     if (classId) filter.classId = classId;
     if (studentId) filter.studentId = studentId;
     if (subjectId) filter.subjectId = subjectId;
+
+    if (req.user.role === 'Student') {
+      const st = await getStudentForUser(req.user);
+      if (!st) return res.json([]);
+      filter.studentId = st._id;
+      delete filter.classId;
+    } else if (req.user.role === 'Parent') {
+      const p = await getParentForUser(req.user);
+      const childIds = p?.childrenIds || [];
+      if (childIds.length === 0) return res.json([]);
+      filter.studentId =
+        studentId && childIds.some((id) => String(id) === String(studentId))
+          ? studentId
+          : { $in: childIds };
+      delete filter.classId;
+    }
 
     const marks = await ExamMark.find(filter)
       .populate('studentId', 'firstName lastName admissionNo rollNo photo')
@@ -128,6 +160,22 @@ router.get('/results/:examId', authorizeModule('exams', 'view'), async (req, res
     const filter = { examId: req.params.examId };
     if (classId) filter.classId = classId;
 
+    let scopedIds = null;
+    if (req.user.role === 'Student') {
+      const st = await getStudentForUser(req.user);
+      if (!st) return res.json([]);
+      scopedIds = new Set([String(st._id)]);
+      filter.studentId = st._id;
+      delete filter.classId;
+    } else if (req.user.role === 'Parent') {
+      const p = await getParentForUser(req.user);
+      const childIds = p?.childrenIds || [];
+      if (childIds.length === 0) return res.json([]);
+      scopedIds = new Set(childIds.map((id) => String(id)));
+      filter.studentId = { $in: childIds };
+      delete filter.classId;
+    }
+
     const [marks, settings] = await Promise.all([
       ExamMark.find(filter)
         .populate('studentId', 'firstName lastName admissionNo rollNo photo parentDetails')
@@ -151,6 +199,7 @@ router.get('/results/:examId', authorizeModule('exams', 'view'), async (req, res
     for (const m of marks) {
       if (!m.studentId) continue;
       const sid = String(m.studentId._id);
+      if (scopedIds && !scopedIds.has(sid)) continue;
       if (!byStudent[sid]) {
         byStudent[sid] = {
           student: m.studentId,

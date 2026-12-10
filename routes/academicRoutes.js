@@ -3,6 +3,8 @@ const AcademicSession = require('../models/AcademicSession');
 const ClassRoom = require('../models/ClassRoom');
 const Subject = require('../models/Subject');
 const Student = require('../models/Student');
+const Teacher = require('../models/Teacher');
+const Settings = require('../models/Settings');
 const { protect, authorizeModule } = require('../middleware/auth');
 const logAudit = require('../utils/auditLogger');
 
@@ -23,6 +25,7 @@ router.post('/sessions', authorizeModule('classes', 'create'), async (req, res) 
   try {
     if (req.body.isActive) {
       await AcademicSession.updateMany({}, { isActive: false });
+      await Settings.updateMany({}, { $set: { activeSessionName: req.body.name } });
     }
     const session = await AcademicSession.create(req.body);
     res.status(201).json(session);
@@ -37,8 +40,11 @@ router.put('/sessions/:id/activate', authorizeModule('classes', 'edit'), async (
     const session = await AcademicSession.findByIdAndUpdate(
       req.params.id,
       { isActive: true },
-      { new: true }
+      { returnDocument: 'after' }
     );
+    if (session?.name) {
+      await Settings.updateMany({}, { $set: { activeSessionName: session.name } });
+    }
     res.json(session);
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -110,7 +116,7 @@ router.post('/classes', authorizeModule('classes', 'create'), async (req, res) =
 router.put('/classes/:id', authorizeModule('classes', 'edit'), async (req, res) => {
   try {
     const cls = await ClassRoom.findByIdAndUpdate(req.params.id, req.body, {
-      new: true,
+      returnDocument: 'after',
       runValidators: true,
     });
     if (!cls) return res.status(404).json({ message: 'Class not found' });
@@ -130,6 +136,7 @@ router.delete('/classes/:id', authorizeModule('classes', 'delete'), async (req, 
   try {
     const cls = await ClassRoom.findByIdAndDelete(req.params.id);
     if (!cls) return res.status(404).json({ message: 'Class not found' });
+    await Subject.updateMany({}, { $pull: { classIds: cls._id } });
     await logAudit(req, {
       action: 'DELETE',
       module: 'classes',
@@ -176,7 +183,7 @@ router.post('/subjects', authorizeModule('subjects', 'create'), async (req, res)
 router.put('/subjects/:id', authorizeModule('subjects', 'edit'), async (req, res) => {
   try {
     const subject = await Subject.findByIdAndUpdate(req.params.id, req.body, {
-      new: true,
+      returnDocument: 'after',
       runValidators: true,
     })
       .populate('classIds', 'name')
@@ -198,6 +205,7 @@ router.delete('/subjects/:id', authorizeModule('subjects', 'delete'), async (req
   try {
     const subject = await Subject.findByIdAndDelete(req.params.id);
     if (!subject) return res.status(404).json({ message: 'Subject not found' });
+    await Teacher.updateMany({}, { $pull: { assignedSubjects: subject._id } });
     await logAudit(req, {
       action: 'DELETE',
       module: 'subjects',

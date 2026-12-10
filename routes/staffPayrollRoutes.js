@@ -1,11 +1,15 @@
 const express = require('express');
 const Staff = require('../models/Staff');
 const Teacher = require('../models/Teacher');
+const User = require('../models/User');
+const Attendance = require('../models/Attendance');
+const Vehicle = require('../models/Vehicle');
 const SalaryRecord = require('../models/SalaryRecord');
 const AccountTransaction = require('../models/AccountTransaction');
 const { protect, authorizeModule } = require('../middleware/auth');
 const logAudit = require('../utils/auditLogger');
 const { notifyAsync } = require('../utils/mailer');
+const { isManagementRole, getStaffForUser, getTeacherForUser } = require('../utils/roleScope');
 
 const router = express.Router();
 router.use(protect);
@@ -21,6 +25,10 @@ router.get('/staff', authorizeModule('staff', 'view'), async (req, res) => {
         { name: new RegExp(search, 'i') },
         { employeeId: new RegExp(search, 'i') },
       ];
+    }
+    if (req.user.role === 'Peon' || req.user.role === 'Chowkidar') {
+      const own = await getStaffForUser(req.user);
+      return res.json(own ? [own] : []);
     }
     const staff = await Staff.find(filter).sort({ createdAt: -1 });
     res.json(staff);
@@ -48,7 +56,36 @@ router.post('/staff', authorizeModule('staff', 'create'), async (req, res) => {
 
 router.put('/staff/:id', authorizeModule('staff', 'edit'), async (req, res) => {
   try {
-    const member = await Staff.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    if (req.user.role === 'Peon' || req.user.role === 'Chowkidar') {
+      const own = await getStaffForUser(req.user);
+      if (!own || String(own._id) !== String(req.params.id)) {
+        return res.status(403).json({ message: 'You can only update your own staff record' });
+      }
+    }
+    const member = await Staff.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' });
+    if (!member) return res.status(404).json({ message: 'Staff not found' });
+
+    await Promise.all([
+      User.updateMany(
+        { linkedProfileId: member._id, linkedModel: 'Staff' },
+        {
+          $set: {
+            name: member.name,
+            phone: member.phone || '',
+            status: member.status === 'Active' ? 'Active' : 'Blocked',
+          },
+        }
+      ),
+      Attendance.updateMany({ targetType: 'Staff', targetId: member._id }, { $set: { targetName: member.name } }),
+      SalaryRecord.updateMany(
+        { employeeType: 'Staff', employeeId: member._id },
+        { $set: { employeeName: member.name } }
+      ),
+      Vehicle.updateMany(
+        { driverId: member._id },
+        { $set: { driverName: member.name, driverPhone: member.phone || '' } }
+      ),
+    ]);
     res.json(member);
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -85,7 +122,13 @@ router.put('/staff/:id/duties/:dutyId', authorizeModule('staff', 'edit'), async 
 
 router.delete('/staff/:id', authorizeModule('staff', 'delete'), async (req, res) => {
   try {
-    await Staff.findByIdAndDelete(req.params.id);
+    const member = await Staff.findByIdAndDelete(req.params.id);
+    if (member) {
+      await Promise.all([
+        User.deleteMany({ linkedProfileId: member._id, linkedModel: 'Staff' }),
+        Attendance.deleteMany({ targetType: 'Staff', targetId: member._id }),
+      ]);
+    }
     res.json({ message: 'Staff deleted' });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -100,6 +143,22 @@ router.get('/payroll', authorizeModule('payroll', 'view'), async (req, res) => {
     if (month) filter.month = month;
     if (employeeType) filter.employeeType = employeeType;
     if (status) filter.status = status;
+
+    if (!isManagementRole(req.user.role) && req.user.role !== 'Accountant') {
+      if (req.user.role === 'Teacher') {
+        const t = await getTeacherForUser(req.user);
+        if (!t) return res.json([]);
+        filter.employeeType = 'Teacher';
+        filter.employeeId = t._id;
+      } else if (req.user.role === 'Peon' || req.user.role === 'Chowkidar') {
+        const s = await getStaffForUser(req.user);
+        if (!s) return res.json([]);
+        filter.employeeType = 'Staff';
+        filter.employeeId = s._id;
+      } else {
+        return res.json([]);
+      }
+    }
     const [records, teachers] = await Promise.all([
       SalaryRecord.find(filter).sort({ month: -1, employeeName: 1 }).lean(),
       Teacher.find().select('paymentDetails photo phone').lean(),
@@ -162,7 +221,7 @@ router.post('/payroll/generate', authorizeModule('payroll', 'create'), async (re
             payments: [],
           },
         },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
       created.push(doc);
     }
@@ -195,7 +254,7 @@ router.post('/payroll/generate', authorizeModule('payroll', 'create'), async (re
             payments: [],
           },
         },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
       created.push(doc);
     }
